@@ -104,6 +104,9 @@ def read_workbook(path):
     for org in orgs:
         codes[norm(org["code"])] += 1
     problems += [f"Member code used more than once: {c!r}" for c, n in codes.items() if n > 1]
+    org_codes = {org["code"] for org in orgs}
+    unknown = sorted({r["code"] for r in programs if r["code"] and r["code"] not in org_codes})
+    problems += [f"List uses code {c!r}, which is not in the Member sheet (Supabase would reject it)" for c in unknown]
     if problems:
         raise SystemExit("Fix these in the workbook first:\n  " + "\n  ".join(problems[:20]))
     return programs, orgs
@@ -184,6 +187,9 @@ def plan_orgs(db_rows, new_rows):
             continue
         old = {f: clean(db_row.get(f)) for f in ORG_FIELDS}
         changes = {f: new[f] for f in ORG_SYNCED_FIELDS if old[f] != new[f]}
+        if "code" in changes:
+            raise SystemExit(f"Organization code '{old['code']}' is now '{new['code']}' in the workbook. Programs "
+                             f"reference the code, so rename it in Supabase yourself, or keep the original spelling.")
         if not changes:
             unchanged += 1
             continue
@@ -246,25 +252,27 @@ def check_deletes(title, deletes, db_count, force):
             f"workbook or sheet, not an edit. Re-run with --force if it is intended. Nothing was changed.")
 
 
-def apply_table(sb, table, key_field, plan, text_fn, embed):
-    """Computes every embedding first (so an OpenAI failure changes nothing), then writes."""
-    updates, inserts, deletes, _ = plan
-
-    # Text to embed: every new row, plus changed rows whose embedded text changed.
+def embed_rows(table, plan, text_fn, embed):
+    """Embeds every new row, plus changed rows whose embedded text changed.
+    Returns {("add"|"update", index): embedding}."""
+    updates, inserts, _, _ = plan
     to_embed = {("add", i): text_fn(row) for i, row in enumerate(inserts)}
     for i, (db_row, changes, reembed) in enumerate(updates):
         if reembed:
             stored = {f: clean(v) for f, v in db_row.items()}
             to_embed[("update", i)] = text_fn({**stored, **changes})
-    embeddings = {}
     if to_embed:
         print(f"Embedding {len(to_embed)} {table} row(s)...")
+    embeddings = {}
     for n, (ref, text) in enumerate(to_embed.items(), 1):
         embeddings[ref] = embed(text)
         if n % 25 == 0:
             print(f"  {n}/{len(to_embed)}")
+    return embeddings
 
-    # Only now touch the database.
+
+def write_changes(sb, table, key_field, plan, embeddings):
+    updates, inserts, _, _ = plan
     for i, (db_row, changes, _) in enumerate(updates):
         payload = blank_to_none(changes)
         if ("update", i) in embeddings:
@@ -273,13 +281,18 @@ def apply_table(sb, table, key_field, plan, text_fn, embed):
     new_rows = [{**blank_to_none(row), "embedding": embeddings[("add", i)]} for i, row in enumerate(inserts)]
     for start in range(0, len(new_rows), BATCH):
         sb.table(table).insert(new_rows[start:start + BATCH]).execute()
+    print(f"{table}: {len(updates)} updated, {len(new_rows)} added.")
+
+
+def write_deletes(sb, table, key_field, plan):
+    deletes = plan[2]
     for start in range(0, len(deletes), BATCH):
         keys = [r[key_field] for r in deletes[start:start + BATCH]]
         sb.table(table).delete().in_(key_field, keys).execute()
-    print(f"{table}: {len(updates)} updated, {len(new_rows)} added, {len(deletes)} removed.")
+    print(f"{table}: {len(deletes)} removed.")
 
 
-def sync(sb, embed, programs, orgs, apply=False, force=False, log=print):
+def sync(sb, embed, programs, orgs, apply=False, force=False):
     """Compares the workbook rows with Supabase; with apply=True also writes the changes."""
     db_programs = fetch_all(sb, "program", "id," + ",".join(PROGRAM_FIELDS))
     db_orgs = fetch_all(sb, "organization", ",".join(ORG_FIELDS))
@@ -291,8 +304,18 @@ def sync(sb, embed, programs, orgs, apply=False, force=False, log=print):
         return db_orgs, program_plan, org_plan
     check_deletes("program", program_plan[2], len(db_programs), force)
     check_deletes("organization", org_plan[2], len(db_orgs), force)
-    apply_table(sb, "organization", "code", org_plan, organization_embedding_text, embed)
-    apply_table(sb, "program", "id", program_plan, program_embedding_text, embed)
+
+    # Every embedding is computed before the first write, so an OpenAI failure changes nothing.
+    org_embeddings = embed_rows("organization", org_plan, organization_embedding_text, embed)
+    program_embeddings = embed_rows("program", program_plan, program_embedding_text, embed)
+
+    # Programs point at organizations by code (foreign key), so the order matters:
+    # new organizations first, programs next, and removed organizations last --
+    # only once the programs that referenced them are gone.
+    write_changes(sb, "organization", "code", org_plan, org_embeddings)
+    write_changes(sb, "program", "id", program_plan, program_embeddings)
+    write_deletes(sb, "program", "id", program_plan)
+    write_deletes(sb, "organization", "code", org_plan)
     return db_orgs, program_plan, org_plan
 
 
